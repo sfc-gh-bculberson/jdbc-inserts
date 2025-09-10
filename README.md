@@ -20,6 +20,7 @@ export SNOWFLAKE_WAREHOUSE="<warehouse>"
 # Optional
 export SNOWFLAKE_ROLE="<role>"
 export SNOWFLAKE_TABLE="BATCH_INSERT_DEMO"
+export PUT_FILE="false"  # set to true/1 to use CSV + PUT + COPY
 ```
 
 ## Build
@@ -33,7 +34,10 @@ Produces an executable JAR at `target/jdbc-inserts-1.0.0.jar`.
 ```bash
 java -jar target/jdbc-inserts-1.0.0.jar
 ```
-The program will create the table if needed and insert batches of rows, committing after each batch and printing progress.
+The program will create the table if needed.
+
+- If `PUT_FILE` is not set or false: it inserts batches using JDBC `addBatch`, committing after each batch and printing timing.
+- If `PUT_FILE` is true: for each batch, it generates a CSV locally, `PUT`s it to the table stage `@%<table>`, then `COPY INTO <table>` from that file, printing per-step timings. The local temp CSV is deleted after upload and copy.
 
 ## Table schema
 ```sql
