@@ -2,6 +2,8 @@ package com.example.snowflake;
 
 import java.io.BufferedWriter;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.io.OutputStreamWriter;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -15,6 +17,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
 import java.util.Random;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.zip.GZIPOutputStream;
 
 public class App {
 
@@ -61,8 +70,13 @@ public class App {
             String putTable = baseTableName + "_PUT";
 
             createTableIfNotExists(connection, jdbcTable);
+            String stageName = null;
             if (putFileMode) {
                 createTableIfNotExists(connection, putTable);
+                stageName = "TMP_STAGE_" + System.currentTimeMillis();
+                try (Statement st = connection.createStatement()) {
+                    st.execute("CREATE TEMPORARY STAGE " + stageName);
+                }
             }
 
             Random random = new Random();
@@ -96,48 +110,44 @@ public class App {
                                     " | table=" + jdbcTable +
                                     " | total_rows=" + (idCounter + batchSize - 1));
 
-                    // PUT/COPY using same records
+                    // PUT/COPY using same records with 32MB chunked uploads to a temporary stage
                     if (putFileMode) {
-                        String fileBase = putTable + "_batch_" + idCounter + "_" + batchSize + "_"
-                                + System.currentTimeMillis() + ".csv";
-                        Path csvPath = writeBatchCsv(records, fileBase);
-                        String fileUri = csvPath.toUri().toString();
-                        long putStartNs;
-                        long putEndNs;
-                        long copyStartNs;
-                        long copyEndNs;
+                        String prefix = putTable + "_batch_" + idCounter + "_" + batchSize + "_"
+                                + System.currentTimeMillis();
+                        List<Path> chunkFiles = writeBatchCsvChunked(records, prefix);
+                        long uploadStartNs = System.nanoTime();
                         try (Statement st = connection.createStatement()) {
-                            String putSql = "PUT '" + fileUri + "' @%" + putTable
-                                    + " AUTO_COMPRESS=FALSE OVERWRITE=TRUE";
-                            putStartNs = System.nanoTime();
-                            st.execute(putSql);
-                            putEndNs = System.nanoTime();
-
-                            String copySql = "COPY INTO " + putTable + " FROM @%" + putTable + "/" + fileBase +
-                                    " FILE_FORMAT=(TYPE=CSV FIELD_OPTIONALLY_ENCLOSED_BY='\\\"' TIMESTAMP_FORMAT='AUTO')";
-                            copyStartNs = System.nanoTime();
-                            st.execute(copySql);
-                            copyEndNs = System.nanoTime();
-
-                            try {
-                                st.execute("REMOVE @%" + putTable + "/" + fileBase);
-                            } catch (SQLException ignored) {
-                            }
-                        } finally {
-                            try {
-                                Files.deleteIfExists(csvPath);
-                            } catch (IOException ignored) {
+                            for (Path p : chunkFiles) {
+                                String putSql = "PUT '" + p.toUri() + "' @" + stageName +
+                                        " AUTO_COMPRESS=FALSE OVERWRITE=TRUE";
+                                st.execute(putSql);
+                                try {
+                                    Files.deleteIfExists(p);
+                                } catch (IOException ignored) {
+                                }
                             }
                         }
+                        long uploadEndNs = System.nanoTime();
 
-                        long copyElapsedMs = (copyEndNs - copyStartNs) / 1_000_000L;
+                        String pattern = ".*" + prefix + ".*\\.csv\\.gz";
+                        long copyStartNs = System.nanoTime();
+                        try (Statement st = connection.createStatement()) {
+                            String copySql = "COPY INTO " + putTable + " FROM @" + stageName +
+                                    " PATTERN='" + pattern
+                                    + "' FILE_FORMAT=(TYPE=CSV COMPRESSION=GZIP FIELD_OPTIONALLY_ENCLOSED_BY='\\\"' TIMESTAMP_FORMAT='AUTO')";
+                            st.execute(copySql);
+                        }
+                        long copyEndNs = System.nanoTime();
+
+                        long uploadMs = (uploadEndNs - uploadStartNs) / 1_000_000L;
+                        long copyMs = (copyEndNs - copyStartNs) / 1_000_000L;
                         double copySeconds = Math.max((copyEndNs - copyStartNs) / 1_000_000_000.0, 1e-9);
                         double copyRps = batchSize / copySeconds;
                         System.out.println(
                                 "PUT/COPY: rows=" + batchSize +
                                         " | rec/s=" + String.format("%.2f", copyRps) +
-                                        " | elapsed_ms=" + copyElapsedMs +
-                                        " | put_ms=" + ((putEndNs - putStartNs) / 1_000_000L) +
+                                        " | elapsed_ms=" + copyMs +
+                                        " | put_ms=" + uploadMs +
                                         " | table=" + putTable +
                                         " | total_rows=" + (idCounter + batchSize - 1));
                     }
@@ -173,8 +183,9 @@ public class App {
     private static Path writeBatchCsv(List<Record> records, String fileBase) throws IOException {
         Path tempDir = Files.createTempDirectory("sf_batch_");
         Path csvPath = tempDir.resolve(fileBase);
-        try (BufferedWriter writer = Files.newBufferedWriter(csvPath, StandardOpenOption.CREATE,
-                StandardOpenOption.TRUNCATE_EXISTING)) {
+        try (GZIPOutputStream gos = new GZIPOutputStream(Files.newOutputStream(csvPath, StandardOpenOption.CREATE,
+                StandardOpenOption.TRUNCATE_EXISTING));
+                BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(gos, StandardCharsets.UTF_8))) {
             for (Record r : records) {
                 writer.write(Integer.toString(r.id));
                 writer.write(',');
@@ -189,6 +200,104 @@ public class App {
             }
         }
         return csvPath;
+    }
+
+    private static List<Path> writeBatchCsvChunked(List<Record> records, String prefix) throws IOException {
+        final long CHUNK_SIZE_BYTES = 32L * 1024L * 1024L; // 32MB
+        Path tempDir = Files.createTempDirectory("sf_batch_");
+        List<Path> files = new ArrayList<>();
+
+        CountingOutputStream countingOut = null;
+        GZIPOutputStream gz = null;
+        BufferedWriter writer = null;
+        int part = 1;
+
+        try {
+            for (int i = 0; i < records.size(); i++) {
+                if (writer == null) {
+                    String name = prefix + String.format("_part%03d.csv.gz", part);
+                    Path path = tempDir.resolve(name);
+                    countingOut = new CountingOutputStream(Files.newOutputStream(path, StandardOpenOption.CREATE,
+                            StandardOpenOption.TRUNCATE_EXISTING));
+                    gz = new GZIPOutputStream(countingOut);
+                    writer = new BufferedWriter(new OutputStreamWriter(gz, StandardCharsets.UTF_8));
+                    files.add(path);
+                    part++;
+                }
+
+                Record r = records.get(i);
+                writer.write(Integer.toString(r.id));
+                writer.write(',');
+                writer.write('"');
+                writer.write(r.name);
+                writer.write('"');
+                writer.write(',');
+                writer.write(Double.toString(r.amount));
+                writer.write(',');
+                writer.write(r.createdAt.toString());
+                writer.newLine();
+
+                if (countingOut.getByteCount() >= CHUNK_SIZE_BYTES) {
+                    // close current file fully so it can be uploaded
+                    writer.flush();
+                    gz.finish();
+                    gz.close();
+                    countingOut.close();
+                    writer = null;
+                    gz = null;
+                    countingOut = null;
+                }
+            }
+        } finally {
+            if (writer != null) {
+                try {
+                    writer.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+        return files;
+    }
+
+    private static final class CountingOutputStream extends OutputStream {
+        private final OutputStream delegate;
+        private long byteCount = 0L;
+
+        CountingOutputStream(OutputStream delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            delegate.write(b);
+            byteCount++;
+        }
+
+        @Override
+        public void write(byte[] b) throws IOException {
+            delegate.write(b);
+            byteCount += b.length;
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            delegate.write(b, off, len);
+            byteCount += len;
+        }
+
+        @Override
+        public void flush() throws IOException {
+            delegate.flush();
+        }
+
+        @Override
+        public void close() throws IOException {
+            delegate.close();
+        }
+
+        long getByteCount() {
+            return byteCount;
+        }
     }
 
     private static java.util.List<Record> generateBatchRecords(Random random, int startId, int batchSize) {
